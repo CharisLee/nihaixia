@@ -54,6 +54,31 @@ MAX_CASE_FORMULAS = 3
 MAX_ACUPOINTS = 3
 MAX_ACU_HITS = 3
 
+# 方剂→经典反查只做旁路上下文，不改 classics 排名；3 方 × 每方 5 条足够。
+MAX_FORMULA_HITS = 3
+MAX_CLASSIC_PER_FORMULA = 5
+MAX_FORMULA_HIT_BLOCK = 600
+
+# 针灸结构化旁路：最多 3 条处方 / 3 条透针 / 3 个耳穴；只做补充，不改 classics 排名。
+MAX_ACU_RX_HITS = 3
+MAX_PENETRATION_HITS = 3
+MAX_EAR_HITS = 3
+MAX_ACU_STRUCT_BLOCK = 600
+
+# 标题锚点：只匹配 skill 自带 classic_index 中的金匮条目，不依赖 App 文件路径。
+SONGBEN_CROSSBOOK = {
+    391: "吐利发汗，脉平，小烦者",
+    392: "阴阳易之为病",
+    393: "大病差后，劳复者",
+    394: "伤寒差以后，更发热",
+    395: "从腰以下有水气者",
+    396: "喜唾久不了了",
+    397: "伤寒解后，虚羸少气",
+    398: "病人脉已解，而日暮微烦",
+}
+SONGBEN_CN = {391: "三九一", 392: "三九二", 393: "三九三", 394: "三九四",
+              395: "三九五", 396: "三九六", 397: "三九七", 398: "三九八"}
+
 ACU_KEYWORDS = {
     "针灸", "针", "灸", "扎针", "下针", "取穴", "穴位", "艾灸", "艾条",
     "刺血", "放血", "耳针", "耳穴", "拔罐", "火罐", "经络", "埋线", "电针",
@@ -299,6 +324,152 @@ def load_formulas():
                     candidates.append(al)
         _CACHE["formulas"] = (items, by_name, candidates)
     return _CACHE["formulas"]
+
+
+def load_formula_index():
+    """方剂→经典/讲稿提及；跳过 App 的 `_v` 版本键。"""
+    if "formula_index" not in _CACHE:
+        _CACHE["formula_index"] = {
+            k: v for k, v in _json("formula_index.json").items()
+            if isinstance(v, dict)
+        }
+    return _CACHE["formula_index"]
+
+
+def _classic_titles():
+    """按 asset 反查标题；j 按 skill 索引中 jingui 顺序对齐 App seq。"""
+    if "classic_titles" not in _CACHE:
+        sh, jg = {}, []
+        for e in load_index():
+            a = e.get("a") or ""
+            if e["s"] == "shanghan":
+                m = re.search(r"clause_(\d+)\.md$", a)
+                if m:
+                    sh[int(m.group(1)) - 1] = e["t"]
+            elif e["s"] == "jingui":
+                jg.append(e["t"])
+        _CACHE["classic_titles"] = (sh, jg)
+    return _CACHE["classic_titles"]
+
+
+def formula_classic_hits(name):
+    """方剂见于哪些伤寒/金匮条目；讲稿提及只给计数，不冒充条文。"""
+    v = load_formula_index().get(name)
+    if not v:
+        return None
+    sh_titles, jg_titles = _classic_titles()
+    out = {"name": name, "shanghan": [], "jingui": [], "lectureCounts": {}}
+    for seq in (v.get("s") or [])[:MAX_CLASSIC_PER_FORMULA]:
+        out["shanghan"].append({
+            "songben": seq + 1,
+            "title": sh_titles.get(seq, ""),
+        })
+    for seq in (v.get("j") or [])[:MAX_CLASSIC_PER_FORMULA]:
+        out["jingui"].append({"title": jg_titles[seq] if seq < len(jg_titles) else ""})
+    for key, label in (("b", "bencao"), ("z", "zhenjiu")):
+        out["lectureCounts"][label] = sum(
+            int(x.get("n") or 0) for x in (v.get(key) or []) if isinstance(x, dict)
+        )
+    return out
+
+
+def crossbook_hits(q):
+    """宋本391-398在金匮；按标题锚点重定向，不依赖 App 资产路径。"""
+    text = normalize(q)
+    nums = []
+    for n in SONGBEN_CROSSBOOK:
+        if re.search(r"(?<!\d){}(?!\d)".format(n), text) or SONGBEN_CN[n] in text:
+            nums.append(n)
+    if not nums:
+        return []
+    out = []
+    for n in nums:
+        anchor = SONGBEN_CROSSBOOK[n]
+        e = next((x for x in load_index()
+                  if x["s"] == "jingui" and anchor in x["t"]), None)
+        if not e:
+            continue
+        out.append({
+            "source": e["s"],
+            "label": label_of(e["s"], e.get("b")),
+            "title": e["t"],
+            "asset": e["a"],
+            "snippet": _snippet(e["x"], -1, len(q), SNIPPET_SPAN),
+            "songben": n,
+        })
+    return out
+
+
+def load_acupuncture():
+    """App同源结构化针灸处方 + 透针；已过滤空穴位/重复透针。"""
+    if "acupuncture" not in _CACHE:
+        d = _json("acupuncture.json")
+        entries = [e for c in d.get("acupuncture", {}).get("categories", [])
+                   for e in c.get("entries", []) if e.get("acupoints")]
+        _CACHE["acupuncture"] = (entries, d.get("penetration") or [])
+    return _CACHE["acupuncture"]
+
+
+def load_ear_points():
+    """国标耳穴；已过滤 indication 为空的条目。"""
+    if "ear_points" not in _CACHE:
+        _CACHE["ear_points"] = _json("ear_points.json").get("points") or []
+    return _CACHE["ear_points"]
+
+
+def retrieve_acupuncture_entries(q):
+    text = normalize(q)
+    out = []
+    for e in load_acupuncture()[0]:
+        names = [e.get("symptom") or ""] + list(e.get("aliases") or [])
+        if not any(n and n in text for n in names):
+            continue
+        out.append({
+            "symptom": e.get("symptom") or "",
+            "acupoints": [p.get("name") for p in e.get("acupoints", [])
+                          if p.get("name")][:12],
+            "source": e.get("source") or "",
+            "notes": e.get("notes") or "",
+        })
+        if len(out) >= MAX_ACU_RX_HITS:
+            break
+    return out
+
+
+def retrieve_penetration_hits(q):
+    text = normalize(q)
+    out = []
+    for p in load_acupuncture()[1]:
+        keys = [p.get("name") or ""] + list(p.get("indications") or [])
+        if not any(k and k in text for k in keys):
+            continue
+        out.append({
+            "name": p.get("name") or "",
+            "indications": list(p.get("indications") or [])[:6],
+            "source": p.get("source") or "",
+        })
+        if len(out) >= MAX_PENETRATION_HITS:
+            break
+    return out
+
+
+def retrieve_ear_hits(q):
+    text = normalize(q)
+    out = []
+    for p in load_ear_points():
+        keys = [p.get("name") or "", p.get("code") or "",
+                p.get("pinyin") or "", p.get("region") or ""]
+        if not any(k and k in text for k in keys):
+            continue
+        out.append({
+            "name": p.get("name") or "",
+            "code": p.get("code") or "",
+            "location": p.get("location") or "",
+            "indication": p.get("indication") or "",
+        })
+        if len(out) >= MAX_EAR_HITS:
+            break
+    return out
 
 
 def load_acupoints():
@@ -952,12 +1123,14 @@ def prepare(q):
             if f not in case_formulas:
                 case_formulas.append(f)
 
+    crossbook = crossbook_hits(q)
+
     # 二跳必须预留槽位，否则第一轮填满 8 条，二跳永远轮不上。
     # 按「每个方剂 1 条」预留，不是固定 3 条：只有 1 个方剂时固定留 3 会
     # 白白砍掉两个意图槽位（实测六症状查询的第 6 个症状被挤掉）。
     reserve = min(len(case_formulas), MAX_CASE_FORMULAS)
     res = retrieve_result(q, priority=priority, extra=expand_terms(aliases),
-                          seed=outline_hits(q) + list(acu_hits),
+                          seed=outline_hits(q) + crossbook + list(acu_hits),
                           cap=MAX_HITS - reserve)
     if case_formulas:
         res = extend_by_formulas(res, case_formulas)
@@ -982,14 +1155,29 @@ def prepare(q):
             "gist": (d.get("explanation") or "").strip(),
         })
 
+    formula_hits = []
+    for name in formulas[:MAX_FORMULA_HITS]:
+        fh = formula_classic_hits(name)
+        if fh:
+            formula_hits.append(fh)
+
+    acu_rx = retrieve_acupuncture_entries(q) if is_acu else []
+    penetration = retrieve_penetration_hits(q) if is_acu else []
+    ear_points = retrieve_ear_hits(q) if is_acu else []
+
     return {
         "classics": res["hits"],
         "matched": res["total"],
         "formulas": formulas,
         "briefs": briefs,
+        "formulaHits": formula_hits,
+        "crossbook": crossbook,
         "cases": cases,
         "caseFormulas": case_formulas,
         "acupoints": acupoints,
+        "acupunctureHits": acu_rx,
+        "penetrationHits": penetration,
+        "earHits": ear_points,
         "diseases": aliases,
         "stats": stats_if_counting(q, res["total"], len(cases)),
         "emergency": is_emergency(q),
@@ -1033,6 +1221,28 @@ def build_context(r, question):
             extra.append("· {}（{}）｜{}".format(
                 p["name"], p.get("meridian", ""), "｜".join(bits)))
         extra.append("")
+    if r.get("acupunctureHits") or r.get("penetrationHits"):
+        lines = ["【针灸处方 / 透针（本地结构化整理；非讲稿原文）】"]
+        for e in r.get("acupunctureHits", []):
+            bits = ["、".join(e["acupoints"])]
+            if e.get("notes"):
+                bits.append("要点：" + _clip(e["notes"], 36))
+            if e.get("source"):
+                bits.append("来源：" + e["source"])
+            lines.append("· {}｜{}".format(e["symptom"], "｜".join(bits)))
+        for p in r.get("penetrationHits", []):
+            lines.append("· {}｜{}｜来源：{}".format(
+                p["name"], "、".join(p["indications"][:4]), _clip(p["source"], 46)))
+        extra.append("\n".join(lines)[:MAX_ACU_STRUCT_BLOCK])
+        extra.append("")
+    if r.get("earHits"):
+        lines = ["【耳穴（GB/T 13734-2008 定位；主治为App自有整理）】"]
+        for p in r["earHits"]:
+            lines.append("· {}（{}）｜定位：{}｜主治：{}".format(
+                p["name"], p["code"], _clip(p["location"], 32),
+                _clip(p["indication"], 46)))
+        extra.append("\n".join(lines)[:MAX_ACU_STRUCT_BLOCK])
+        extra.append("")
     if r["diseases"]:
         extra.append(disease_brief(r["diseases"]))
         extra.append("")
@@ -1051,6 +1261,30 @@ def build_context(r, question):
                 parts.append("要点 " + _clip(b["gist"], 40))
             if parts:
                 extra.append("· {}：{}".format(b["name"], "｜".join(parts)))
+        extra.append("")
+    if r.get("formulaHits"):
+        lines = ["【方剂见于经典（本地预索引；提及≠该方出处）】"]
+        for h in r["formulaHits"][:MAX_FORMULA_HITS]:
+            bits = []
+            if h["shanghan"]:
+                bits.append("伤寒·" + "、".join(
+                    "宋本{}条".format(x["songben"]) for x in h["shanghan"]))
+            if h["jingui"]:
+                bits.append("金匮·" + "、".join(
+                    _clip(x["title"], 18) for x in h["jingui"]))
+            counts = h.get("lectureCounts") or {}
+            if counts.get("bencao"):
+                bits.append("本草讲稿{}处".format(counts["bencao"]))
+            if counts.get("zhenjiu"):
+                bits.append("针灸讲稿{}处".format(counts["zhenjiu"]))
+            lines.append("· {}：{}".format(h["name"], "；".join(bits)))
+        extra.append("\n".join(lines)[:MAX_FORMULA_HIT_BLOCK])
+        extra.append("")
+    if r.get("crossbook"):
+        lines = ["【宋本跨书归属】宋本391-398正文收在金匮，不是伤寒未覆盖"]
+        lines.extend("· 宋本{}条 → 金匮·{}".format(h["songben"], _clip(h["title"], 46))
+                     for h in r["crossbook"])
+        extra.append("\n".join(lines)[:MAX_FORMULA_HIT_BLOCK])
         extra.append("")
     if r["cases"]:
         extra.append("【倪师医案】（本地医案库，引用时写「医案 #序号」）")
@@ -1142,7 +1376,37 @@ def _selftest():
     assert "白虎汤" not in unverified_formulas("用白虎汤即可", ra), "有据方名不得误报"
     assert "一物瓜蒂汤" in unverified_formulas("再用一物瓜蒂汤", ra), "无据方名须挑出"
 
-    print("selftest OK：切词/检索/医案/穴位/二跳/自由率/多意图/审计 全部通过")
+    # P0：方剂→经典反查（旁路，不改 classics 排名）
+    fi = load_formula_index()
+    assert len(fi) == 278 and "_v" not in fi, "方剂索引须跳过版本键"
+    fh = formula_classic_hits("桂枝汤")
+    assert fh and fh["shanghan"] and fh["jingui"], "桂枝汤应有伤寒/金匮命中"
+    assert all(x["songben"] > 0 for x in fh["shanghan"]), "伤寒须输出宋本条号"
+    rc = prepare("桂枝汤")
+    ctx = build_context(rc, "桂枝汤")
+    assert "【方剂见于经典" in ctx and "assets/" not in ctx, "反查块不得输出 asset"
+
+    # P1：宋本391-398跨书重定向（标题锚点须唯一）
+    for n, anchor in SONGBEN_CROSSBOOK.items():
+        hits = [e for e in load_index()
+                if e["s"] == "jingui" and anchor in e["t"]]
+        assert len(hits) == 1, "宋本{}锚点不唯一".format(n)
+    cb = prepare("宋本398条")
+    assert any(h.get("songben") == 398 for h in cb["crossbook"]), "398须重定向金匮"
+    cb_ctx = build_context(cb, "宋本398条")
+    assert "【宋本跨书归属】" in cb_ctx and "assets/" not in cb_ctx
+
+    # P1：针灸结构化旁路（过滤后的安全子集）
+    ears = load_ear_points()
+    assert ears and all(e.get("indication") for e in ears), "耳穴须过滤空主治"
+    rx = retrieve_acupuncture_entries("冠心病针灸")
+    assert rx and rx[0]["symptom"] == "冠心病", "冠心病处方应命中"
+    acu_ctx = build_context(prepare("冠心病针灸"), "冠心病针灸")
+    assert "【针灸处方 / 透针" in acu_ctx, "针灸旁路块须出现"
+    assert "assets/" not in acu_ctx and "medicalCase" not in acu_ctx
+    assert "【耳穴" in build_context(prepare("耳穴 神门"), "耳穴 神门")
+
+    print("selftest OK：切词/检索/医案/穴位/二跳/自由率/多意图/审计/方剂反查/跨书/针灸旁路 全部通过")
 
 
 def main(argv):
